@@ -13,7 +13,7 @@
 | cargo-audit | RustSec advisories for every crate in `Cargo.lock`. |
 | Semgrep CE + OSV-Scanner | The factory's own rules; OSV advisories over `Cargo.lock`. |
 | gitleaks | Secret scanning locally and in CI. |
-| GitHub Actions + Dependabot | Thin CI wrapper over the local gates; weekly dependency updates. |
+| GitHub Actions | Thin CI wrapper over the local gates. |
 
 ## Discarded
 

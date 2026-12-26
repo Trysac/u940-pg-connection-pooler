@@ -18,8 +18,8 @@ use pg_connection_pooler::codec::{
 use pg_connection_pooler::connector::handshake_server;
 use pg_connection_pooler::md5::{md5_bytes, md5_hex};
 use pg_connection_pooler::{
-    ClientStream, Config, Connector, ErrorKind, PoolError, Pooler, ServerStream, TcpConnector,
-    md5_password,
+    ClientAuth, ClientStream, Config, Connector, ErrorKind, PoolError, Pooler, ServerStream,
+    TcpConnector, md5_password,
 };
 
 // --- In-memory bidirectional pipe for deterministic client & server streams ---
@@ -887,6 +887,7 @@ fn md5_auth_wrong_password_and_sasl_unsupported_and_named_parse_refused() {
     let connector = Arc::new(ScriptedConnector::default_tx_aware());
     let config = Config {
         users: vec![("bench".to_string(), "pw".to_string())],
+        client_auth: ClientAuth::Md5,
         salt_source: Box::new(|| [1, 2, 3, 4]),
         ..Config::default()
     };
@@ -1095,7 +1096,7 @@ fn tcp_connector_handshakes_ok_cleartext_md5_and_sasl_error() {
                 }
                 10 => {
                     let mut body = 10i32.to_be_bytes().to_vec();
-                    body.extend_from_slice(b"SCRAM-SHA-256\0\0");
+                    body.extend_from_slice(b"SCRAM-SHA-256-PLUS\0\0");
                     write_message(&mut server_side, &Message { tag: b'R', body }).unwrap();
                     return;
                 }
@@ -1384,4 +1385,78 @@ fn protocol_constants_match_pg_spec() {
     assert_eq!(GSS_REQUEST_CODE, 80_877_104);
     assert_eq!(CANCEL_REQUEST_CODE, 80_877_102);
     let _ = Box::new(Cursor::new(Vec::<u8>::new())) as Box<dyn ClientStream>;
+}
+
+/// Logs in to a pooler that knows `bench`/`pw`; returns the outcome at both ends.
+fn scram_login(user: &str, password: &str) -> (Result<(), PoolError>, Result<(), PoolError>) {
+    let config = Config {
+        users: vec![("bench".to_string(), "pw".to_string())],
+        ..Config::default()
+    };
+    let pooler = Pooler::new(config, Arc::new(ScriptedConnector::default_tx_aware()));
+    let (mut client, server) = DuplexStream::pair();
+    let end = thread::spawn(move || pooler.handle_client(Box::new(server)));
+    let login = handshake_server(&mut client, user, "app", Some(password), 16_777_216).map(|_| ());
+    drop(client);
+    (login, end.join().unwrap())
+}
+
+#[test]
+fn clients_log_in_with_scram_by_default() {
+    scram_login("bench", "pw").0.unwrap();
+    for (user, password) in [("bench", "wrong"), ("nobody", "pw"), ("nobody", "")] {
+        let (client, server) = scram_login(user, password);
+        assert_eq!(client.unwrap_err().code(), "auth_failed", "{user}");
+        assert_eq!(server.unwrap_err().code(), "auth_failed", "{user}");
+    }
+}
+
+#[test]
+fn a_backend_that_skips_its_scram_proof_is_refused() {
+    let (mut pooler_side, mut backend) = DuplexStream::pair();
+    let end = thread::spawn(move || {
+        read_startup(&mut backend, 16_777_216).unwrap();
+        let mut body = 10i32.to_be_bytes().to_vec();
+        body.extend_from_slice(b"SCRAM-SHA-256\0\0");
+        write_message(&mut backend, &Message { tag: b'R', body }).unwrap();
+        let first = read_message(&mut backend, 16_777_216).unwrap();
+        let text = String::from_utf8_lossy(&first.body).to_string();
+        let nonce = text.split("r=").nth(1).unwrap().to_string();
+        let mut body = 11i32.to_be_bytes().to_vec();
+        body.extend_from_slice(format!("r={nonce}abc,s=AAAA,i=4096").as_bytes());
+        write_message(&mut backend, &Message { tag: b'R', body }).unwrap();
+        read_message(&mut backend, 16_777_216).unwrap();
+        // A real server signs here. This one goes straight to "you are in".
+        let body = 0i32.to_be_bytes().to_vec();
+        write_message(&mut backend, &Message { tag: b'R', body }).unwrap();
+        write_message(&mut backend, &ready_for_query(b'I')).unwrap();
+    });
+    let res = handshake_server(&mut pooler_side, "bench", "app", Some("pw"), 16_777_216);
+    assert_eq!(res.unwrap_err().code(), "protocol_violation");
+    end.join().unwrap();
+}
+
+#[test]
+fn an_unauthenticated_client_cannot_send_a_large_message() {
+    let config = Config {
+        users: vec![("bench".to_string(), "pw".to_string())],
+        ..Config::default()
+    };
+    let pooler = Pooler::new(config, Arc::new(ScriptedConnector::default_tx_aware()));
+    let (mut client, server) = DuplexStream::pair();
+    let end = thread::spawn(move || pooler.handle_client(Box::new(server)));
+    write_startup(&mut client, "bench", "app").unwrap();
+    assert_eq!(read_message(&mut client, 1024).unwrap().tag, b'R');
+    let body = vec![b'x'; 70_000];
+    write_message(&mut client, &Message { tag: b'p', body }).unwrap();
+    assert_eq!(read_message(&mut client, 1024).unwrap().tag, b'E');
+    let err = end.join().unwrap().unwrap_err();
+    assert_eq!(err.code(), "message_too_large");
+}
+
+#[test]
+fn md5_salts_are_random_by_default() {
+    let config = Config::default();
+    let salts: std::collections::HashSet<_> = (0..8).map(|_| (config.salt_source)()).collect();
+    assert!(salts.len() > 1, "{salts:?}");
 }

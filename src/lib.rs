@@ -8,8 +8,9 @@ pub mod connector;
 pub mod error;
 pub mod md5;
 pub mod pool;
+mod scram;
 
 pub use connector::{Connector, HandshakedTcpStream, ServerStream, TcpConnector};
 pub use error::{ErrorKind, PoolError};
 pub use md5::md5_password;
-pub use pool::{ClientStream, Config, Pooler, Stats};
+pub use pool::{ClientAuth, ClientStream, Config, Pooler, Stats};

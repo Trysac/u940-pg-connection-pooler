@@ -7,6 +7,7 @@
 | Rust stable, edition 2024 | `rust-version` 1.88; one toolchain covers build, test, docs and format. |
 | Cargo + Cargo.lock | Built-in dependency management with crates.io checksums; gates build with `--locked`. |
 | rustfmt + clippy | The canonical formatter and linter (`all` and `pedantic`, `-D warnings`). |
+| `sha2`, `hmac`, `pbkdf2`, `subtle`, `getrandom`, `base64`, `stringprep` | SCRAM-SHA-256 (ADR 0003). |
 | cargo test + proptest | Integration, doc and property-based tests. |
 | cargo-llvm-cov | Line coverage from rustc's own instrumentation; runs on Linux, Windows and in containers. |
 | cargo-audit | RustSec advisories for every crate in `Cargo.lock`. |

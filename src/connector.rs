@@ -7,6 +7,7 @@ use std::sync::Mutex;
 use crate::codec::{Message, read_message, write_message, write_startup};
 use crate::error::PoolError;
 use crate::md5::md5_password;
+use crate::scram;
 
 const DEFAULT_MAX_STARTUP_MESSAGE: usize = 16_777_216;
 
@@ -65,7 +66,8 @@ pub trait Connector: Send + Sync {
 pub struct TcpConnector {
     /// Backend socket address (e.g. `"127.0.0.1:5432"`).
     pub addr: String,
-    /// Optional password used when the backend requests cleartext (3) or MD5 (5) authentication.
+    /// Optional password used when the backend requests cleartext (3), MD5 (5) or SCRAM-SHA-256 (10)
+    /// authentication.
     pub password: Option<String>,
     cached_params: Mutex<Vec<(String, String)>>,
 }
@@ -93,8 +95,8 @@ impl TcpConnector {
 
 /// Performs the PostgreSQL backend startup handshake on an existing stream `s`.
 ///
-/// Handles `AuthenticationOk` (0), `AuthenticationCleartextPassword` (3), and
-/// `AuthenticationMD5Password` (5), collects `ParameterStatus` (`'S'`) and ignores
+/// Handles `AuthenticationOk` (0), `AuthenticationCleartextPassword` (3),
+/// `AuthenticationMD5Password` (5) and `AuthenticationSASL` (10, SCRAM-SHA-256), collects `ParameterStatus` (`'S'`) and ignores
 /// `BackendKeyData` (`'K'`) and `NoticeResponse` (`'N'`) until `ReadyForQuery` (`'Z'`).
 ///
 /// # Errors
@@ -145,6 +147,10 @@ pub fn handshake_server(
                             .map_err(|e| PoolError::io(&e))?;
                         s.flush().map_err(|e| PoolError::io(&e))?;
                     }
+                    10 => {
+                        let pw = password.ok_or_else(PoolError::auth_failed)?;
+                        scram_exchange(s, &msg.body[4..], pw, max_message_bytes)?;
+                    }
                     other => return Err(PoolError::unsupported_auth(other)),
                 }
             }
@@ -166,6 +172,59 @@ pub fn handshake_server(
                 ));
             }
         }
+    }
+}
+
+/// Runs the whole SCRAM exchange. It ends only after the server proved that it knows the password.
+fn scram_exchange(
+    s: &mut dyn ServerStream,
+    mechanisms: &[u8],
+    password: &str,
+    max_message_bytes: usize,
+) -> Result<(), PoolError> {
+    if !mechanisms
+        .split(|&b| b == 0)
+        .any(|m| m == scram::MECHANISM.as_bytes())
+    {
+        return Err(PoolError::unsupported_auth(10));
+    }
+    let client = scram::Client::new(password, scram::nonce()?);
+    let first = client.first();
+    let mut body = scram::MECHANISM.as_bytes().to_vec();
+    body.push(0);
+    let length = u32::try_from(first.len()).unwrap_or(u32::MAX);
+    body.extend_from_slice(&length.to_be_bytes());
+    body.extend_from_slice(first.as_bytes());
+    send_password_message(s, body)?;
+
+    let (answer, expected) = client.finish(&read_sasl(s, 11, max_message_bytes)?)?;
+    send_password_message(s, answer.into_bytes())?;
+    scram::check_server_final(&read_sasl(s, 12, max_message_bytes)?, &expected)
+}
+
+fn send_password_message(s: &mut dyn ServerStream, body: Vec<u8>) -> Result<(), PoolError> {
+    write_message(s, &Message { tag: b'p', body }).map_err(|e| PoolError::io(&e))?;
+    s.flush().map_err(|e| PoolError::io(&e))
+}
+
+/// Reads the authentication message `code` of the SASL exchange; any other one breaks it.
+fn read_sasl(
+    s: &mut dyn ServerStream,
+    code: i32,
+    max_message_bytes: usize,
+) -> Result<String, PoolError> {
+    let msg = read_message(s, max_message_bytes)?;
+    if msg.tag == b'E' {
+        return Err(PoolError::auth_failed());
+    }
+    match msg.body.split_first_chunk::<4>() {
+        Some((got, data)) if msg.tag == b'R' && i32::from_be_bytes(*got) == code => {
+            String::from_utf8(data.to_vec())
+                .map_err(|_| PoolError::protocol_violation("invalid UTF-8 in SASL message"))
+        }
+        _ => Err(PoolError::protocol_violation(
+            "unexpected message during SASL",
+        )),
     }
 }
 

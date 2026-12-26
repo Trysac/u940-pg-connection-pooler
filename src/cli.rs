@@ -6,7 +6,7 @@ use std::net::TcpListener;
 use std::sync::Arc;
 
 use crate::connector::TcpConnector;
-use crate::pool::{Config, Pooler};
+use crate::pool::{ClientAuth, Config, Pooler};
 
 const MAX_USERS_FILE_BYTES: usize = 1_048_576;
 
@@ -21,6 +21,8 @@ pub struct ServeArgs {
     pub pool_size: usize,
     /// Optional path to a `user:password` file.
     pub users_file: Option<String>,
+    /// How the clients authenticate.
+    pub client_auth: ClientAuth,
     /// Optional backend server password.
     pub server_password: Option<String>,
 }
@@ -45,6 +47,7 @@ pub fn parse_args(args: &[String]) -> Result<ServeArgs, String> {
     let mut server = "127.0.0.1:5432".to_string();
     let mut pool_size: usize = 10;
     let mut users_file: Option<String> = None;
+    let mut client_auth = ClientAuth::default();
     let mut server_password: Option<String> = None;
 
     let mut i = 1;
@@ -65,6 +68,13 @@ pub fn parse_args(args: &[String]) -> Result<ServeArgs, String> {
                 }
             }
             "--users" => users_file = Some(val.clone()),
+            "--client-auth" => {
+                client_auth = match val.as_str() {
+                    "scram-sha-256" => ClientAuth::ScramSha256,
+                    "md5" => ClientAuth::Md5,
+                    _ => return Err(format!("invalid --client-auth '{val}'")),
+                }
+            }
             "--server-password" => server_password = Some(val.clone()),
             other => return Err(format!("unknown flag '{other}'")),
         }
@@ -76,6 +86,7 @@ pub fn parse_args(args: &[String]) -> Result<ServeArgs, String> {
         server,
         pool_size,
         users_file,
+        client_auth,
         server_password,
     })
 }
@@ -118,7 +129,7 @@ pub fn run(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
     if args.first().is_some_and(|a| a == "--help" || a == "-h") {
         let _ = writeln!(
             stdout,
-            "Usage: pg-connection-pooler serve [--listen ADDR] [--server ADDR] [--pool-size N] [--users FILE]"
+            "Usage: trysac-pg-connection-pooler serve [--listen ADDR] [--server ADDR] [--pool-size N] [--users FILE] [--client-auth scram-sha-256|md5] [--server-password PASSWORD]"
         );
         return 0;
     }
@@ -161,6 +172,7 @@ pub fn run(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
     let config = Config {
         pool_size: parsed.pool_size,
         users,
+        client_auth: parsed.client_auth,
         ..Config::default()
     };
     let connector = Arc::new(TcpConnector::new(parsed.server, parsed.server_password));

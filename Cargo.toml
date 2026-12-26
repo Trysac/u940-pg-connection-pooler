@@ -4,7 +4,7 @@ name = "trysac-pg-connection-pooler"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
-description = "PostgreSQL transaction-mode connection pooler speaking the v3 wire protocol, with md5 client auth, bounded wait queues and server reuse at idle ReadyForQuery"
+description = "PostgreSQL transaction-mode connection pooler speaking the v3 wire protocol, with SCRAM-SHA-256 on both sides, bounded wait queues and server reuse at idle ReadyForQuery"
 license = "MIT"
 repository = "https://github.com/Trysac/u940-pg-connection-pooler"
 readme = "README.md"
@@ -20,6 +20,13 @@ path = "src/lib.rs"
 conformance = []
 
 [dependencies]
+base64 = "0.23.1"
+getrandom = "0.4.4"
+hmac = "0.13.0"
+pbkdf2 = "0.13.0"
+sha2 = "0.11.3"
+stringprep = "0.1.5"
+subtle = "2.6.1"
 
 [dev-dependencies]
 proptest = { version = "1", default-features = false, features = ["std"] }

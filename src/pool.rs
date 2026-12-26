@@ -9,19 +9,33 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::codec::{
-    Message, Startup, auth_md5_challenge, auth_ok, backend_key_data, error_response,
-    parse_password_body, read_message, read_startup, ready_for_query, write_message,
+    Message, Startup, auth_md5_challenge, auth_message, auth_ok, backend_key_data, error_response,
+    parse_password_body, parse_sasl_initial, read_message, read_startup, ready_for_query,
+    write_message,
 };
 use crate::connector::{Connector, ServerStream, parse_parameter_status};
 use crate::error::{ErrorKind, PoolError};
 use crate::md5::md5_password;
+use crate::scram;
+use subtle::ConstantTimeEq;
 
 const POOLER_BACKEND_PID: i32 = 12_345;
 const POOLER_BACKEND_KEY: i32 = 67_890;
+const MAX_AUTH_MESSAGE: usize = 65_535;
 
 /// A bidirectional stream from a PostgreSQL client.
 pub trait ClientStream: Read + Write + Send {}
 impl<T: Read + Write + Send> ClientStream for T {}
+
+/// How clients prove their password when [`Config::users`] is not empty.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClientAuth {
+    /// SCRAM-SHA-256: nothing that crosses the wire can be replayed.
+    #[default]
+    ScramSha256,
+    /// `PostgreSQL`'s `md5` challenge, for drivers that have no SCRAM.
+    Md5,
+}
 
 /// Configuration for [`Pooler`].
 pub struct Config {
@@ -35,7 +49,10 @@ pub struct Config {
     pub max_message_bytes: usize,
     /// Allowed `(user, password)` pairs. An empty list enables `trust` mode.
     pub users: Vec<(String, String)>,
-    /// Source of 4-byte random salts for MD5 authentication challenges.
+    /// How those users authenticate.
+    pub client_auth: ClientAuth,
+    /// Source of 4-byte salts for MD5 authentication challenges, random by default. A constant salt
+    /// lets whoever saw one login repeat it.
     pub salt_source: Box<dyn Fn() -> [u8; 4] + Send + Sync>,
 }
 
@@ -47,9 +64,19 @@ impl Default for Config {
             pool_timeout: Duration::from_secs(5),
             max_message_bytes: 16_777_216,
             users: Vec::new(),
-            salt_source: Box::new(|| [1, 2, 3, 4]),
+            client_auth: ClientAuth::default(),
+            salt_source: Box::new(random_salt),
         }
     }
+}
+
+/// # Panics
+///
+/// Panics when the operating system has no randomness to give: a guessable salt would be worse.
+fn random_salt() -> [u8; 4] {
+    let mut salt = [0u8; 4];
+    getrandom::fill(&mut salt).expect("the operating system gives random bytes");
+    salt
 }
 
 impl std::fmt::Debug for Config {
@@ -59,6 +86,7 @@ impl std::fmt::Debug for Config {
             .field("max_clients", &self.max_clients)
             .field("pool_timeout", &self.pool_timeout)
             .field("max_message_bytes", &self.max_message_bytes)
+            .field("client_auth", &self.client_auth)
             .field("users_count", &self.users.len())
             .finish_non_exhaustive()
     }
@@ -296,35 +324,71 @@ impl Pooler {
             .find(|(u, _)| u == user)
             .map(|(_, p)| p.as_str());
 
-        let salt = (self.inner.config.salt_source)();
-        write_message(client, &auth_md5_challenge(salt)).map_err(|e| PoolError::io(&e))?;
-        client.flush().map_err(|e| PoolError::io(&e))?;
-
-        let msg = match read_message(client, self.inner.config.max_message_bytes) {
-            Ok(m) => m,
-            Err(err) => {
-                if matches!(err.kind(), ErrorKind::MessageTooLarge { .. }) {
-                    let _ = send_error_and_flush(client, "08P01", &err.to_string());
+        let result = match self.inner.config.client_auth {
+            ClientAuth::Md5 => self.md5_client(client, user, expected_pw),
+            ClientAuth::ScramSha256 => self.scram_client(client, expected_pw),
+        };
+        if let Err(err) = &result {
+            let _ = match err.kind() {
+                ErrorKind::AuthFailed => {
+                    send_error_and_flush(client, "28P01", "password authentication failed")
                 }
-                return Err(err);
-            }
-        };
-        if msg.tag != b'p' {
-            let _ = send_error_and_flush(client, "08P01", "expected PasswordMessage");
-            return Err(PoolError::protocol_violation("expected PasswordMessage"));
+                ErrorKind::MessageTooLarge { .. } | ErrorKind::ProtocolViolation(_) => {
+                    send_error_and_flush(client, "08P01", &err.to_string())
+                }
+                _ => Ok(()),
+            };
         }
+        result
+    }
 
+    fn md5_client(
+        &self,
+        client: &mut dyn ClientStream,
+        user: &str,
+        expected_pw: Option<&str>,
+    ) -> Result<(), PoolError> {
+        let salt = (self.inner.config.salt_source)();
+        send_and_flush(client, &auth_md5_challenge(salt))?;
+        let msg = self.read_password_message(client)?;
         let given = parse_password_body(&msg.body)?;
-        let Some(pw) = expected_pw else {
-            let _ = send_error_and_flush(client, "28P01", "password authentication failed");
-            return Err(PoolError::auth_failed());
-        };
-        let expected_digest = md5_password(user, pw, salt);
-        if given != expected_digest {
-            let _ = send_error_and_flush(client, "28P01", "password authentication failed");
-            return Err(PoolError::auth_failed());
+        let expected = expected_pw.map(|pw| md5_password(user, pw, salt));
+        match expected {
+            Some(e) if bool::from(e.as_bytes().ct_eq(given.as_bytes())) => Ok(()),
+            _ => Err(PoolError::auth_failed()),
         }
-        Ok(())
+    }
+
+    fn scram_client(
+        &self,
+        client: &mut dyn ClientStream,
+        expected_pw: Option<&str>,
+    ) -> Result<(), PoolError> {
+        let offer = format!("{}\0\0", scram::MECHANISM);
+        send_and_flush(client, &auth_message(10, offer.as_bytes()))?;
+        let msg = self.read_password_message(client)?;
+        let (mechanism, first) = parse_sasl_initial(&msg.body)?;
+        if mechanism != scram::MECHANISM {
+            return Err(PoolError::protocol_violation("unknown SASL mechanism"));
+        }
+        let server = scram::Server::new(first)?;
+        send_and_flush(client, &auth_message(11, server.first().as_bytes()))?;
+        let msg = self.read_password_message(client)?;
+        let answer = std::str::from_utf8(&msg.body)
+            .map_err(|_| PoolError::protocol_violation("invalid UTF-8 in SASL message"))?;
+        let last = server.finish(answer, expected_pw)?;
+        write_message(client, &auth_message(12, last.as_bytes())).map_err(|e| PoolError::io(&e))
+    }
+
+    /// Reads a `'p'` message. The sender is not authenticated yet, so it gets a small limit.
+    fn read_password_message(&self, client: &mut dyn ClientStream) -> Result<Message, PoolError> {
+        let limit = self.inner.config.max_message_bytes.min(MAX_AUTH_MESSAGE);
+        let msg = read_message(client, limit)?;
+        if msg.tag == b'p' {
+            Ok(msg)
+        } else {
+            Err(PoolError::protocol_violation("expected PasswordMessage"))
+        }
     }
 
     fn message_loop(
@@ -725,5 +789,10 @@ fn send_error_and_ready(
     let err_msg = error_response(sqlstate, message);
     write_message(client, &err_msg).map_err(|e| PoolError::io(&e))?;
     write_message(client, &ready_for_query(status)).map_err(|e| PoolError::io(&e))?;
+    client.flush().map_err(|e| PoolError::io(&e))
+}
+
+fn send_and_flush(client: &mut dyn ClientStream, msg: &Message) -> Result<(), PoolError> {
+    write_message(client, msg).map_err(|e| PoolError::io(&e))?;
     client.flush().map_err(|e| PoolError::io(&e))
 }

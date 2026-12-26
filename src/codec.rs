@@ -253,6 +253,27 @@ pub fn auth_md5_challenge(salt: [u8; 4]) -> Message {
     Message { tag: b'R', body }
 }
 
+/// Builds an authentication message (`'R'`) with `code` and its payload.
+pub(crate) fn auth_message(code: i32, payload: &[u8]) -> Message {
+    let mut body = Vec::with_capacity(4 + payload.len());
+    body.extend_from_slice(&code.to_be_bytes());
+    body.extend_from_slice(payload);
+    Message { tag: b'R', body }
+}
+
+/// Splits a `SASLInitialResponse` (`'p'`) body into the mechanism and the client's first message.
+pub(crate) fn parse_sasl_initial(body: &[u8]) -> Result<(&str, &str), PoolError> {
+    let malformed = || PoolError::protocol_violation("malformed SASLInitialResponse");
+    let end = body.iter().position(|&b| b == 0).ok_or_else(malformed)?;
+    let (mechanism, rest) = (&body[..end], &body[end + 1..]);
+    let (length, data) = rest.split_first_chunk::<4>().ok_or_else(malformed)?;
+    if usize::try_from(i32::from_be_bytes(*length)) != Ok(data.len()) {
+        return Err(malformed());
+    }
+    let text = |raw| std::str::from_utf8(raw).map_err(|_| malformed());
+    Ok((text(mechanism)?, text(data)?))
+}
+
 /// Builds `BackendKeyData` (`'K'`, pid + secret key).
 #[must_use]
 pub fn backend_key_data(pid: i32, key: i32) -> Message {
